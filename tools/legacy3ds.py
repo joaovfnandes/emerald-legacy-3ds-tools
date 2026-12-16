@@ -3,6 +3,7 @@
 """Check the inputs or inspect the local output of an Emerald Legacy 3DS build."""
 
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -284,6 +285,93 @@ def merge_plan(base, left, right, include_paths=False):
     return outcome
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result, "duplicate key in spawn audit JSON")
+        result[key] = value
+    return result
+
+
+def read_spawn_audit(path):
+    limit = 64 * 1024
+    with open(path, "rb", opener=open_nonblocking) as file:
+        before = measure(file)
+        need(before[2] <= limit, "spawn audit exceeds 64 KiB")
+        data = file.read(limit + 1)
+        need(len(data) <= limit and before == measure(file), "spawn audit changed while reading")
+    try:
+        audit = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeError, ValueError, RecursionError):
+        raise CheckFailed("invalid spawn audit JSON") from None
+
+    need(type(audit) is dict and audit.keys() == {
+        "schema", "state_key", "eligible_frames", "period_frames", "reloaded_at_start",
+        "extra_resets", "expirations", "capacity_skips", "attempts", "rejections", "accepted",
+        "presentation_events", "first_presentations", "recreations",
+    }, "unexpected or missing spawn audit fields")
+    need(type(audit["schema"]) is int and audit["schema"] == 1, "unsupported spawn audit schema")
+    need(type(audit["state_key"]) is str and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", audit["state_key"]),
+         "state_key must be a short neutral label")
+    need(audit["reloaded_at_start"] is True, "timer must be freshly reloaded at the start")
+
+    def count(value):
+        return type(value) is int and 0 <= value <= 2**53 - 1
+
+    for key in audit.keys() - {"schema", "state_key", "reloaded_at_start", "rejections"}:
+        need(count(audit[key]), f"{key} must be a nonnegative integer")
+
+    rejected = audit["rejections"]
+    need(type(rejected) is dict and len(rejected) <= 32 and all(
+        re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) and count(value)
+        for key, value in rejected.items()
+    ), "rejections must be counts by neutral reason code")
+    need(audit["extra_resets"] == 0, "extra timer resets invalidate the fixed-period window")
+    frames, period = audit["eligible_frames"], audit["period_frames"]
+    need(frames > 0 and period > 0, "eligible frames and effective period must be positive")
+    need(audit["expirations"] == frames // period, "expirations disagree with the declared frame period")
+    need(audit["expirations"] == audit["capacity_skips"] + audit["attempts"],
+         "expirations must equal capacity skips plus attempts")
+    need(audit["attempts"] == sum(rejected.values()) + audit["accepted"],
+         "attempts must equal all rejections plus accepted spawns")
+    need(audit["presentation_events"] == audit["first_presentations"] + audit["recreations"],
+         "presentation events must equal first presentations plus recreations")
+    need(audit["first_presentations"] <= audit["accepted"],
+         "first presentations exceed newly accepted logical spawns")
+    return audit
+
+
+def summarize_spawn_audit(audit):
+    frames, attempts = audit["eligible_frames"], audit["attempts"]
+    return {
+        "eligible_frames": frames,
+        "expirations_per_eligible_frame": str(Fraction(audit["expirations"], frames)),
+        "accepted_per_eligible_frame": str(Fraction(audit["accepted"], frames)),
+        "accepted_per_attempt": str(Fraction(audit["accepted"], attempts)) if attempts else None,
+        "capacity_skips": audit["capacity_skips"],
+        "first_presentations": audit["first_presentations"],
+        "recreations": audit["recreations"],
+    }
+
+
+def check_spawn_audit(reference, candidate=None):
+    left = read_spawn_audit(reference)
+    report = {"verified": True, "reference": summarize_spawn_audit(left)}
+    if candidate is None:
+        return report
+    right = read_spawn_audit(candidate)
+    need(left["state_key"] == right["state_key"], "paired windows must declare the same state")
+    need(left["eligible_frames"] == right["eligible_frames"], "paired windows need equal eligible frames")
+    need(left["expirations"] > 0 and right["expirations"] > 0,
+         "both paired windows must contain a timer expiration")
+    report["candidate"] = summarize_spawn_audit(right)
+    report["candidate_to_reference_rate"] = {
+        "expected_timer": str(Fraction(left["period_frames"], right["period_frames"])),
+        "observed_expirations": str(Fraction(right["expirations"], left["expirations"])),
+    }
+    return report
+
+
 def sha256_arg(value):
     if not re.fullmatch("[0-9a-fA-F]{64}", value):
         raise argparse.ArgumentTypeError("expected a 64-digit hexadecimal SHA-256")
@@ -307,6 +395,9 @@ def parser():
     proc.add_argument("--expect-short", required=True, metavar="TEXT")
     proc.add_argument("--expect-long", metavar="TEXT", help="also allow this exact long description")
     proc.add_argument("--slot", type=int, action="append", metavar="N", help="slot 0–15; repeat to select (default: all)")
+    proc = subs.add_parser("check-spawn-audit", help="check aggregated spawn counts and timer cadence")
+    proc.add_argument("reference", type=Path)
+    proc.add_argument("candidate", type=Path, nargs="?")
     proc = subs.add_parser("check-inputs", help="confirm exact ROM hashes and upstream HEAD commits")
     proc.add_argument("base", type=Path)
     proc.add_argument("legacy", type=Path)
@@ -342,6 +433,8 @@ def main(argv=None):
         elif args.command == "check-title-change":
             result = check_title_change(args.before, args.after, short=args.expect_short,
                                         long=args.expect_long, slots=args.slot)
+        elif args.command == "check-spawn-audit":
+            result = check_spawn_audit(args.reference, args.candidate)
         elif args.command == "plan-merge":
             result = merge_plan(git_snapshot(args.base), git_snapshot(args.port),
                                 git_snapshot(args.legacy), args.paths)

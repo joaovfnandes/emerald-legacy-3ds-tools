@@ -45,6 +45,17 @@ def title_build(*, romfs=True):
     return buf
 
 
+def spawn_summary(**overrides):
+    return {
+        "schema": 1, "state_key": "fixture-a", "eligible_frames": 225,
+        "period_frames": 40, "reloaded_at_start": True, "extra_resets": 0,
+        "expirations": 5, "capacity_skips": 2, "attempts": 3,
+        "rejections": {"placement": 1}, "accepted": 2,
+        "presentation_events": 3, "first_presentations": 2, "recreations": 1,
+        **overrides,
+    }
+
+
 class FixtureTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -287,6 +298,85 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("expected a regular file", result.stderr)
         self.assertNotIn(str(pipe), result.stderr)
+
+    def spawn_file(self, name="reference.json", **values):
+        return self.fixture(json.dumps(spawn_summary(**values)).encode(), name)
+
+    def test_spawn_audit_verify_pair_cli(self):
+        reference = self.spawn_file()
+        candidate = self.spawn_file("candidate.json", period_frames=20, expirations=11,
+                                    capacity_skips=6, attempts=5, rejections={"placement": 2},
+                                    accepted=3, presentation_events=12, recreations=10)
+        result = self.cli("check-spawn-audit", reference, candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["candidate_to_reference_rate"], {
+            "expected_timer": "2", "observed_expirations": "11/5",
+        })
+        self.assertEqual(report["reference"]["expirations_per_eligible_frame"], "1/45")
+        self.assertEqual(report["candidate"]["accepted_per_attempt"], "3/5")
+        self.assertEqual(report["candidate"]["first_presentations"], 2)
+        for secret in (str(reference), str(candidate), "fixture-a"):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_spawn_audit_all_expirations_skipped_at_capacity(self):
+        reference = self.spawn_file(capacity_skips=5, attempts=0, rejections={}, accepted=0,
+                                    presentation_events=20, first_presentations=0, recreations=20)
+        report = legacy3ds.check_spawn_audit(reference)["reference"]
+        self.assertEqual(report["expirations_per_eligible_frame"], "1/45")
+        self.assertEqual(report["accepted_per_eligible_frame"], "0")
+        self.assertIsNone(report["accepted_per_attempt"])
+        self.assertEqual(report["recreations"], 20)
+
+    def test_spawn_audit_rejects_invalid_accounting_or_clock(self):
+        cases = (
+            ({"eligible_frames": True}, "integer"),
+            ({"attempts": 3.0}, "integer"),
+            ({"accepted": -1}, "integer"),
+            ({"recreated": 1}, "fields"),
+            ({"host_seconds": 123}, "fields"),
+            ({"eligible_frames": 0}, "positive"),
+            ({"period_frames": 0}, "positive"),
+            ({"reloaded_at_start": 1}, "freshly reloaded"),
+            ({"extra_resets": 1}, "extra timer resets"),
+            ({"expirations": 4, "capacity_skips": 1}, "frame period"),
+            ({"capacity_skips": 1}, "capacity skips plus attempts"),
+            ({"rejections": {"placement": 0}}, "rejections plus accepted"),
+            ({"rejections": {"placement": False}}, "counts by neutral reason"),
+            ({"presentation_events": 4}, "first presentations plus recreations"),
+            ({"first_presentations": 3, "recreations": 0}, "exceed newly accepted"),
+        )
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(legacy3ds.CheckFailed, expected):
+                    legacy3ds.check_spawn_audit(self.spawn_file(**changes))
+
+    def test_spawn_audit_pair_checks_state_frames_and_nonvacuous_window(self):
+        reference = self.spawn_file()
+        for change, expected in (
+            ({"state_key": "fixture-b"}, "same state"),
+            ({"eligible_frames": 222}, "equal eligible frames"),
+        ):
+            with self.assertRaisesRegex(legacy3ds.CheckFailed, expected):
+                legacy3ds.check_spawn_audit(reference, self.spawn_file("candidate.json", **change))
+        reference = self.spawn_file(period_frames=900, capacity_skips=0, expirations=0,
+                                    attempts=0, accepted=0, rejections={},
+                                    presentation_events=0, first_presentations=0, recreations=0)
+        with self.assertRaisesRegex(legacy3ds.CheckFailed, "contain a timer expiration"):
+            legacy3ds.check_spawn_audit(reference, reference)
+
+    def test_spawn_audit_cli_rejects_duplicate_and_invalid_json_without_echoing(self):
+        valid = json.dumps(spawn_summary()).encode()
+        for data in (b"{", b"\xff", b"[]", b"x" * 65537,
+                     b'{"schema": 1, ' + valid[1:],
+                     valid.replace(b'"placement": 1', b'"placement": 1, "placement": 1')):
+            with self.subTest(size=len(data)):
+                path = self.fixture(data, "invalid-audit.json")
+                error = self.cli("check-spawn-audit", path)
+                self.assertEqual(error.returncode, 2)
+                self.assertEqual(error.stdout, "")
+                self.assertNotIn(str(path), error.stderr)
+                self.assertNotIn("fixture-a", error.stderr)
 
     def test_input_hash_success_and_rejection(self):
         dummy = b"synthetic data"

@@ -23,5 +23,9 @@ local/
 *.elf
 *.log
 *.png
+!/docs/images/level-42.png
+!/docs/images/metal-coat.png
+!/docs/images/route-101-2d.png
+!/docs/images/route-101-voxel.png
 *.zip
 *.tar*

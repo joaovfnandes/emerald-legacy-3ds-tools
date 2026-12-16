@@ -1,6 +1,25 @@
 # Emerald Legacy 3DS Tools
 
-Check local inputs and builds for a personal Emerald Legacy 3DS port. This is **not** the port source, an installer or a download of the game.
+**Tools only.** Check local inputs and compare 3DSX builds for a personal Pokémon Emerald Legacy port. This repository does not include the port, a game download or an installer.
+
+## <img src="docs/images/voxel.svg" alt="" width="24" height="24"> Route 101
+
+The path north from Littleroot Town in both modes. In Voxel mode the camera tilts, the trees gain depth and the map stays on the lower screen.
+
+| 2D · Top-down view | Voxel · 3D view |
+| :---: | :---: |
+| ![Route 101 from above, with the player between two rows of trees](docs/images/route-101-2d.png) | ![Route 101 at an angle, with raised trees and the path visible beyond them](docs/images/route-101-voxel.png) |
+
+## <img src="docs/images/evolution.svg" alt="" width="24" height="24"> Evolutions without trading
+
+| Scyther → Scizor | Kadabra → Alakazam |
+| :---: | :---: |
+| ![Evolution screen confirming that Scyther became Scizor](docs/images/metal-coat.png) | ![Evolution screen confirming that Kadabra became Alakazam](docs/images/level-42.png) |
+| Scyther evolved with a Metal Coat. | Kadabra evolved at level 42. |
+
+These screenshots document a private test build running in the Azahar emulator. They are **not** covered by the MIT license. See [credits and rights](NOTICE.md).
+
+## <img src="docs/images/terminal.svg" alt="" width="24" height="24"> Command line
 
 Requires Python 3.9+ and Git. No third-party Python packages.
 

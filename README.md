@@ -28,6 +28,7 @@ python3 tools/legacy3ds.py check-inputs emerald.gba emerald-legacy.gba /path/to/
 python3 tools/legacy3ds.py plan-merge /path/to/base /path/to/port /path/to/legacy
 python3 tools/legacy3ds.py inspect build.3dsx --require-smdh --require-romfs
 python3 tools/legacy3ds.py compare build.3dsx backup.3dsx
+python3 tools/legacy3ds.py check-title-change before.3dsx after.3dsx --expect-short "New title"
 python3 -B -m unittest discover -s tests -v
 ```
 
@@ -35,6 +36,7 @@ python3 -B -m unittest discover -s tests -v
 - `plan-merge` counts paths changed on each side against an explicit common base. Use `--paths` to list them. It does not merge, detect renames, or open file contents. Review any divergent paths before integrating.
 - `inspect` checks 3DSX section bounds and prints SHA-256 digests without extracting content. Use `--expect-sha256` to check a transfer. It does not validate every relocation, directory entry or game behavior.
 - `compare` reports whether the files are identical and which of the program, SMDH and RomFS sections match. It does not rebuild either file.
+- `check-title-change` checks that at least one selected SMDH text field changed, all selected fields match the expected null-terminated UTF-16LE text with zero padding, and every other byte is identical. All 16 slots are selected by default; repeat `--slot N` for specific slots (0–15). Add `--expect-long "New description"` only if the long description may also change. Author, icons, SMDH settings, 3DSX header, program and RomFS must stay byte-identical. This is a read-only comparison, not a check of authenticity, emulator identity, save compatibility or how a launcher displays the title.
 - Exit codes: `0` for success, `1` for different builds, `2` for invalid input or a failed check.
 
 Use your own baseline dump and obtain the [Legacy 1.1.4 patch](https://github.com/cRz-Shadows/Pokemon_Emerald_Legacy/releases/tag/V1.1.4) from its authors. These tools do not apply that GBA patch to a Nintendo 3DS build. A local 3DS port still requires the integration, SDK and game data described in the [upstream development guide](https://github.com/ZallaxDev/emerald-3ds/blob/v0.6.0/docs/DEVELOPMENT.md).

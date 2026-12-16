@@ -12,12 +12,18 @@ import stat
 import struct
 import subprocess
 import sys
+from typing import NamedTuple
 
 BASE_SHA1 = "f3ae088181bf583e55daf962a92bb46f4f1d07b7"
 LEGACY_SHA1 = "cbd71af65ee3dcd53280a6a12014bfb11e8f626a"
 PORT_COMMIT = "95b49135dfba3e3a14247766310ec08612a31bdf"
 LEGACY_COMMIT = "b16b0a9cff776e81246e3972fef6eab5cf4e710d"
 CHUNK = 1024 * 1024
+SMDH_SLOTS = 16
+SMDH_TEXT_START = 8
+SMDH_SLOT_BYTES = 0x200
+SMDH_SHORT_BYTES = 0x80
+SMDH_LONG_BYTES = 0x100
 
 
 class CheckFailed(ValueError):
@@ -80,25 +86,42 @@ def check_parts(file, file_size, payload_end, smdh_at, smdh_bytes, romfs_at):
             cursor = offset + length
 
 
+class Layout(NamedTuple):
+    header_size: int
+    program_end: int
+    smdh_at: int
+    smdh_bytes: int
+    romfs_at: int
+    code: int
+    rodata: int
+    data: int
+    bss: int
+
+
+def read_layout(file, size):
+    kind, hsize, rsize, version, flags, code, rodata, data, bss = struct.unpack(
+        "<4sHH6I", read_at(file, 0, 32)
+    )
+    need(kind == b"3DSX", "not a 3DSX file")
+    need(hsize in (32, 44) and rsize == 8 and version == flags == 0,
+         "unsupported 3DSX header or relocation format")
+    need(code > 0 and bss <= data, "invalid 3DSX segment sizes")
+    # Three relocation headers, each with absolute and relative entry counts.
+    entry_counts = struct.unpack("<6I", read_at(file, hsize, 3 * rsize))
+    main_end = hsize + 3 * rsize + code + rodata + data - bss + 4 * sum(entry_counts)
+    need(main_end <= size, "truncated code, data or relocation tables")
+    smdh_at, smdh_bytes, romfs_at = (
+        struct.unpack("<3I", read_at(file, 32, 12)) if hsize == 44 else (0, 0, 0)
+    )
+    check_parts(file, size, main_end, smdh_at, smdh_bytes, romfs_at)
+    return Layout(hsize, main_end, smdh_at, smdh_bytes, romfs_at, code, rodata, data, bss)
+
+
 def inspect(path, *, require_smdh=False, require_romfs=False):
     with path.open("rb", buffering=0) as file:
         before = measure(file)
         size = before[2]
-        kind, hsize, rsize, version, flags, code, rodata, data, bss = struct.unpack(
-            "<4sHH6I", read_at(file, 0, 32)
-        )
-        need(kind == b"3DSX", "not a 3DSX file")
-        need(hsize in (32, 44) and rsize == 8 and version == flags == 0,
-             "unsupported 3DSX header or relocation format")
-        need(code > 0 and bss <= data, "invalid 3DSX segment sizes")
-        # Three relocation headers, each with absolute and relative entry counts.
-        entry_counts = struct.unpack("<6I", read_at(file, hsize, 3 * rsize))
-        main_end = hsize + 3 * rsize + code + rodata + data - bss + 4 * sum(entry_counts)
-        need(main_end <= size, "truncated code, data or relocation tables")
-        smdh_at, smdh_bytes, romfs_at = (
-            struct.unpack("<3I", read_at(file, 32, 12)) if hsize == 44 else (0, 0, 0)
-        )
-        check_parts(file, size, main_end, smdh_at, smdh_bytes, romfs_at)
+        hsize, main_end, smdh_at, smdh_bytes, romfs_at, code, rodata, data, bss = read_layout(file, size)
         need(not require_smdh or smdh_at != 0, "embedded SMDH is required")
         need(not require_romfs or romfs_at != 0, "embedded RomFS is required")
         parts = {
@@ -115,6 +138,77 @@ def inspect(path, *, require_smdh=False, require_romfs=False):
         result = {"size": size, "sha256": digest_range(file, 0, size), "parts": parts}
         need(measure(file) == before, "file changed during inspection")
     return result
+
+
+def padded_utf16(text, width, name):
+    need("\0" not in text, f"{name} cannot contain NUL")
+    try:
+        encoded = text.encode("utf-16le")
+    except UnicodeError:
+        raise CheckFailed(f"{name} is not valid UTF-16 text") from None
+    need(len(encoded) <= width - 2, f"{name} does not fit with a UTF-16 terminator")
+    return encoded.ljust(width, b"\0")
+
+
+def same_range(left, right, start, stop):
+    left.seek(start)
+    right.seek(start)
+    for offset in range(start, stop, CHUNK):
+        size = min(stop - offset, CHUNK)
+        a, b = left.read(size), right.read(size)
+        need(len(a) == len(b) == size, "file changed or ended during comparison")
+        if a != b:
+            return False
+    return True
+
+
+def open_nonblocking(path, flags):
+    # Reject named pipes at fstat instead of waiting for a writer to open them.
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def check_title_change(left, right, *, short, long=None, slots=None):
+    if slots is None:
+        slots = range(SMDH_SLOTS)
+    slots = sorted(set(slots))
+    need(slots and 0 <= slots[0] and slots[-1] < SMDH_SLOTS, "SMDH slots must be between 0 and 15")
+    need(short != "", "short title cannot be empty")
+    fields = [("short title", 0, padded_utf16(short, SMDH_SHORT_BYTES, "short title"))]
+    if long is not None:
+        fields.append(("long description", SMDH_SHORT_BYTES,
+                       padded_utf16(long, SMDH_LONG_BYTES, "long description")))
+
+    with open(left, "rb", buffering=0, opener=open_nonblocking) as old, \
+            open(right, "rb", buffering=0, opener=open_nonblocking) as new:
+        before, after = measure(old), measure(new)
+        size = before[2]
+        need(size == after[2], "3DSX file sizes differ")
+        layout = read_layout(old, size)
+        other = read_layout(new, size)
+        need(layout.smdh_at and other.smdh_at, "both 3DSX files need an embedded SMDH")
+        need(layout == other, "3DSX layouts differ")
+        start, end = layout.smdh_at, layout.smdh_at + layout.smdh_bytes
+        old_data = read_at(old, start, layout.smdh_bytes)
+        new_data = read_at(new, start, layout.smdh_bytes)
+        need(old_data[4:6] == new_data[4:6] == b"\0\0", "unsupported SMDH version")
+
+        expected = bytearray(old_data)
+        changed_slots = []
+        for slot in slots:
+            base = SMDH_TEXT_START + slot * SMDH_SLOT_BYTES
+            for name, offset, data in fields:
+                region = slice(base + offset, base + offset + len(data))
+                need(new_data[region] == data, f"SMDH slot {slot}: {name} does not match")
+                expected[region] = data
+            if expected[base:base + SMDH_SLOT_BYTES] != old_data[base:base + SMDH_SLOT_BYTES]:
+                changed_slots.append(slot)
+
+        need(new_data == expected, "protected SMDH bytes changed")
+        need(same_range(old, new, 0, start), "3DSX bytes before SMDH changed")
+        need(same_range(old, new, end, size), "3DSX bytes after SMDH changed")
+        need(measure(old) == before and measure(new) == after, "file changed during comparison")
+        need(changed_slots, "no selected SMDH text changed")
+        return {"verified": True, "slots_checked": slots, "changed_slots": changed_slots}
 
 
 def check_rom(path, label, expected):
@@ -207,6 +301,12 @@ def parser():
     proc = subs.add_parser("compare", help="check whether two 3DSX builds are byte-for-byte identical")
     proc.add_argument("left", type=Path)
     proc.add_argument("right", type=Path)
+    proc = subs.add_parser("check-title-change", help="verify that only selected embedded SMDH text changed")
+    proc.add_argument("before", type=Path)
+    proc.add_argument("after", type=Path)
+    proc.add_argument("--expect-short", required=True, metavar="TEXT")
+    proc.add_argument("--expect-long", metavar="TEXT", help="also allow this exact long description")
+    proc.add_argument("--slot", type=int, action="append", metavar="N", help="slot 0–15; repeat to select (default: all)")
     proc = subs.add_parser("check-inputs", help="confirm exact ROM hashes and upstream HEAD commits")
     proc.add_argument("base", type=Path)
     proc.add_argument("legacy", type=Path)
@@ -239,6 +339,9 @@ def main(argv=None):
                 },
             }
             status = 0 if result["identical"] else 1
+        elif args.command == "check-title-change":
+            result = check_title_change(args.before, args.after, short=args.expect_short,
+                                        long=args.expect_long, slots=args.slot)
         elif args.command == "plan-merge":
             result = merge_plan(git_snapshot(args.base), git_snapshot(args.port),
                                 git_snapshot(args.legacy), args.paths)

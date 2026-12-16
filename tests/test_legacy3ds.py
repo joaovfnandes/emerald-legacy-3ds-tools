@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 import hashlib
 import json
+import os
 import struct
 import tempfile
 
@@ -25,6 +26,23 @@ def toy_program(*, extended=False, romfs=False, smdh=False):
     metadata = struct.pack("<3I", hsize + len(payload) if smdh else 0,
                            len(icon), hsize + len(payload) + len(icon) if romfs else 0)
     return bytearray(header + metadata + payload + icon + (image if romfs else b""))
+
+
+def fixture_title(data, slot, value, *, offset=0, width=128):
+    icon_offset = struct.unpack_from("<I", data, 32)[0]
+    start = icon_offset + 8 + slot * 512 + offset
+    field = value.encode("utf-16le").ljust(width, b"\0")
+    assert len(field) == width
+    data[start:start + width] = field
+
+
+def title_build(*, romfs=True):
+    buf = toy_program(extended=True, romfs=romfs, smdh=True)
+    for slot in range(16):
+        fixture_title(buf, slot, "Fixture before")
+        fixture_title(buf, slot, "Fixture description", offset=128, width=256)
+        fixture_title(buf, slot, "Fixture publisher", offset=384)
+    return buf
 
 
 class FixtureTest(unittest.TestCase):
@@ -137,6 +155,138 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(different.returncode, 1)
         self.assertEqual(json.loads(different.stdout)["matching_parts"],
                          {"program": True, "romfs": False, "smdh": True})
+
+    def test_title_change_all_slots_read_only_cli(self):
+        old_data = title_build()
+        new_data = bytearray(old_data)
+        title = "Café 🧪"
+        for slot in range(16):
+            fixture_title(new_data, slot, title)
+        old = self.fixture(old_data, "before.3dsx")
+        new = self.fixture(new_data, "after.3dsx")
+        result = self.cli("check-title-change", old, new, "--expect-short", title)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "verified": True, "slots_checked": list(range(16)), "changed_slots": list(range(16))
+        })
+        for output in (result.stdout, result.stderr):
+            for secret in (str(old), str(new), title, "Fixture publisher", "Fixture before"):
+                self.assertNotIn(secret, output)
+        self.assertEqual(old.read_bytes(), old_data)
+        self.assertEqual(new.read_bytes(), new_data)
+
+    def test_title_change_selected_slots_with_long_description_no_romfs(self):
+        old_data = title_build(romfs=False)
+        new_data = bytearray(old_data)
+        for slot in (1, 4):
+            fixture_title(new_data, slot, "New")
+            fixture_title(new_data, slot, "Changed description", offset=128, width=256)
+        old = self.fixture(old_data, "before.3dsx")
+        new = self.fixture(new_data, "after.3dsx")
+        result = self.cli("check-title-change", old, new, "--expect-short", "New",
+                          "--expect-long", "Changed description", "--slot", 4, "--slot", 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed_slots"], [1, 4])
+        for flags in ([], ["--slot", 1], ["--slot", 1, "--slot", 4]):
+            result = self.cli("check-title-change", old, new, "--expect-short", "New", *flags)
+            self.assertEqual(result.returncode, 2, result.stdout)
+
+    def test_title_change_rejects_every_protected_region(self):
+        base = title_build()
+        start, size, romfs = struct.unpack_from("<3I", base, 32)
+        # A synthetic relocation entry plus an unchanged gap before the SMDH.
+        base[start:start] = bytes(4) + b"gap!"
+        struct.pack_into("<I", base, 44, 1)
+        struct.pack_into("<3I", base, 32, start + 8, size, romfs + 8)
+        start += 8
+        romfs += 8
+        base.extend(bytes(2**20 + 16))
+        before = self.fixture(base, "before.3dsx")
+        after_data = bytearray(base)
+        fixture_title(after_data, 1, "New")
+        self.assertTrue(legacy3ds.check_title_change(
+            before, self.fixture(after_data), short="New", slots=[1])["verified"])
+        changed = {
+            "code": 68, "rodata": 72, "relocation": start - 8, "gap": start - 1,
+            "unselected slot": start + 8, "reserved": start + 6,
+            "description": start + 8 + 512 + 128, "publisher": start + 8 + 512 + 384,
+            "settings": start + 0x2008, "StreetPass ID": start + 0x2034,
+            "small icon": start + 0x2040, "large icon": start + 0x24C0,
+            "RomFS data": romfs + 55, "late trailing byte": len(base) - 1,
+        }
+        for region, offset in changed.items():
+            with self.subTest(region=region):
+                tampered = bytearray(after_data)
+                tampered[offset] ^= 1
+                with self.assertRaisesRegex(legacy3ds.CheckFailed, "changed"):
+                    legacy3ds.check_title_change(before, self.fixture(tampered), short="New", slots=[1])
+
+    def test_title_change_rejects_bad_text_and_padding(self):
+        base = title_build()
+        before = self.fixture(base, "before.3dsx")
+        title = "X" * 61 + "🧪"
+        new = bytearray(base)
+        fixture_title(new, 0, title)
+        self.assertTrue(legacy3ds.check_title_change(
+            before, self.fixture(new), short=title, slots=[0])["verified"])
+        self.assertRaisesRegex(legacy3ds.CheckFailed, "terminator", legacy3ds.check_title_change,
+                               before, self.fixture(new), short=title + "!", slots=[0])
+        self.assertRaisesRegex(legacy3ds.CheckFailed, "NUL", legacy3ds.check_title_change,
+                               before, self.fixture(new), short="X\0Y", slots=[0])
+        self.assertRaisesRegex(legacy3ds.CheckFailed, "valid UTF-16", legacy3ds.check_title_change,
+                               before, self.fixture(new), short="\ud800", slots=[0])
+        short_end = struct.unpack_from("<I", new, 32)[0] + 8 + 128
+        new[short_end - 1] = 0xD8
+        self.assertRaisesRegex(legacy3ds.CheckFailed, "does not match", legacy3ds.check_title_change,
+                               before, self.fixture(new), short=title, slots=[0])
+
+    def test_title_change_rejects_malformed_headers_or_no_change(self):
+        base = title_build()
+        before = self.fixture(base, "before.3dsx")
+        new = bytearray(base)
+        fixture_title(new, 0, "New")
+        start, size, _ = struct.unpack_from("<3I", new, 32)
+        cases = [
+            (36, 0, "SMDH range"),
+            (32, 45, "SMDH range"),
+            (40, start + size - 1, "RomFS range"),
+        ]
+        for offset, value, error in cases:
+            with self.subTest(offset=offset):
+                bad = bytearray(new)
+                struct.pack_into("<I", bad, offset, value)
+                self.assertRaisesRegex(legacy3ds.CheckFailed, error, legacy3ds.check_title_change,
+                                       before, self.fixture(bad), short="New", slots=[0])
+        bad = bytearray(new)
+        bad[start + 4] = 1
+        self.assertRaisesRegex(legacy3ds.CheckFailed, "unsupported SMDH version",
+                               legacy3ds.check_title_change, before, self.fixture(bad),
+                               short="New", slots=[0])
+        for filename, data, message in (
+            ("truncated.3dsx", new[:-1], "sizes differ"),
+            ("no-change.3dsx", base, "no selected SMDH text changed"),
+        ):
+            title = "Fixture before" if "no-change" in filename else "New"
+            result = self.cli("check-title-change", before, self.fixture(data, filename),
+                              "--expect-short", title, "--slot", 0)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn(filename, result.stderr)
+        self.assertEqual(self.cli("check-title-change", before, self.fixture(new),
+                                  "--expect-short", "New", "--slot", 16).returncode, 2)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipe requires POSIX")
+    def test_title_change_named_pipe_fails_without_waiting_for_writer(self):
+        pipe = self.root / "pipe"
+        os.mkfifo(pipe)
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/legacy3ds.py"), "check-title-change",
+             str(pipe), str(self.fixture(title_build())), "--expect-short", "New"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("expected a regular file", result.stderr)
+        self.assertNotIn(str(pipe), result.stderr)
 
     def test_input_hash_success_and_rejection(self):
         dummy = b"synthetic data"
